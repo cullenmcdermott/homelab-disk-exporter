@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -67,7 +68,7 @@ type diskInfo struct {
 	SizeBytes  float64
 	CephOSD    int // -1 if not a Ceph device
 
-	// SMART data
+	// SMART data; NaN means the drive doesn't report it, and the metric is left out
 	Temperature      float64
 	PercentageUsed   float64
 	AvailableSpare   float64
@@ -77,6 +78,7 @@ type diskInfo struct {
 	UnsafeShutdowns  float64
 	MediaErrors      float64
 	CriticalWarning  float64
+	SmartPassed      float64 // SATA only: overall SMART health, 1 passed, 0 failed
 	HasSMART         bool
 }
 
@@ -95,6 +97,7 @@ type diskCollector struct {
 	unsafeDesc       *prometheus.Desc
 	mediaErrDesc     *prometheus.Desc
 	critWarnDesc     *prometheus.Desc
+	passedDesc       *prometheus.Desc
 	scrapeDurDesc    *prometheus.Desc
 	devicesTotalDesc *prometheus.Desc
 }
@@ -108,7 +111,7 @@ func newDiskCollector(nodeName string) *diskCollector {
 		infoDesc:         prometheus.NewDesc("homelab_disk_info", "Disk info metric", infoLabels, nil),
 		sizeDesc:         prometheus.NewDesc("homelab_disk_size_bytes", "Disk size in bytes", labels, nil),
 		tempDesc:         prometheus.NewDesc("homelab_disk_temperature_celsius", "Disk temperature", labels, nil),
-		usedDesc:         prometheus.NewDesc("homelab_disk_percentage_used", "NVMe percentage used indicator", labels, nil),
+		usedDesc:         prometheus.NewDesc("homelab_disk_percentage_used", "Rated write endurance used, in percent", labels, nil),
 		spareDesc:        prometheus.NewDesc("homelab_disk_available_spare_percent", "NVMe available spare", labels, nil),
 		pohDesc:          prometheus.NewDesc("homelab_disk_power_on_hours_total", "Power-on hours", labels, nil),
 		readDesc:         prometheus.NewDesc("homelab_disk_data_read_bytes_total", "Total data read in bytes", labels, nil),
@@ -116,6 +119,7 @@ func newDiskCollector(nodeName string) *diskCollector {
 		unsafeDesc:       prometheus.NewDesc("homelab_disk_unsafe_shutdowns_total", "Unsafe shutdowns count", labels, nil),
 		mediaErrDesc:     prometheus.NewDesc("homelab_disk_media_errors_total", "Media errors count", labels, nil),
 		critWarnDesc:     prometheus.NewDesc("homelab_disk_critical_warning", "NVMe critical warning bitmask", labels, nil),
+		passedDesc:       prometheus.NewDesc("homelab_disk_smart_passed", "SATA overall SMART health (1 passed, 0 failed)", labels, nil),
 		scrapeDurDesc:    prometheus.NewDesc("homelab_disk_scrape_duration_seconds", "Time to collect disk metrics", []string{"node"}, nil),
 		devicesTotalDesc: prometheus.NewDesc("homelab_disk_devices_total", "Total discovered disk devices", []string{"node"}, nil),
 	}
@@ -135,6 +139,7 @@ func (c *diskCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.unsafeDesc
 	ch <- c.mediaErrDesc
 	ch <- c.critWarnDesc
+	ch <- c.passedDesc
 	ch <- c.scrapeDurDesc
 	ch <- c.devicesTotalDesc
 }
@@ -165,15 +170,19 @@ func (c *diskCollector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(c.sizeDesc, prometheus.GaugeValue, d.SizeBytes, c.nodeName, d.Device)
 
 		if d.HasSMART {
-			ch <- prometheus.MustNewConstMetric(c.tempDesc, prometheus.GaugeValue, d.Temperature, c.nodeName, d.Device)
-			ch <- prometheus.MustNewConstMetric(c.usedDesc, prometheus.GaugeValue, d.PercentageUsed, c.nodeName, d.Device)
-			ch <- prometheus.MustNewConstMetric(c.spareDesc, prometheus.GaugeValue, d.AvailableSpare, c.nodeName, d.Device)
-			ch <- prometheus.MustNewConstMetric(c.pohDesc, prometheus.GaugeValue, d.PowerOnHours, c.nodeName, d.Device)
-			ch <- prometheus.MustNewConstMetric(c.readDesc, prometheus.GaugeValue, d.DataReadBytes, c.nodeName, d.Device)
-			ch <- prometheus.MustNewConstMetric(c.writtenDesc, prometheus.GaugeValue, d.DataWrittenBytes, c.nodeName, d.Device)
-			ch <- prometheus.MustNewConstMetric(c.unsafeDesc, prometheus.GaugeValue, d.UnsafeShutdowns, c.nodeName, d.Device)
-			ch <- prometheus.MustNewConstMetric(c.mediaErrDesc, prometheus.GaugeValue, d.MediaErrors, c.nodeName, d.Device)
-			ch <- prometheus.MustNewConstMetric(c.critWarnDesc, prometheus.GaugeValue, d.CriticalWarning, c.nodeName, d.Device)
+			for _, m := range []struct {
+				desc  *prometheus.Desc
+				value float64
+			}{
+				{c.tempDesc, d.Temperature}, {c.usedDesc, d.PercentageUsed}, {c.spareDesc, d.AvailableSpare},
+				{c.pohDesc, d.PowerOnHours}, {c.readDesc, d.DataReadBytes}, {c.writtenDesc, d.DataWrittenBytes},
+				{c.unsafeDesc, d.UnsafeShutdowns}, {c.mediaErrDesc, d.MediaErrors}, {c.critWarnDesc, d.CriticalWarning},
+				{c.passedDesc, d.SmartPassed},
+			} {
+				if !math.IsNaN(m.value) {
+					ch <- prometheus.MustNewConstMetric(m.desc, prometheus.GaugeValue, m.value, c.nodeName, d.Device)
+				}
+			}
 		}
 	}
 
@@ -382,6 +391,8 @@ func readNVMeSMART(d *diskInfo) bool {
 	// Media errors: bytes 160-175
 	d.MediaErrors = readUint128AsFloat(buf[160:176])
 
+	d.SmartPassed = math.NaN() // CriticalWarning is the NVMe health flag
+
 	d.HasSMART = true
 	return true
 }
@@ -414,21 +425,24 @@ func readUint128AsFloat(b []byte) float64 {
 // --- SATA SMART via smartctl ---
 
 type smartctlOutput struct {
+	ModelName   string `json:"model_name"`
+	SmartStatus struct {
+		Passed *bool `json:"passed"`
+	} `json:"smart_status"`
 	Temperature struct {
-		Current int `json:"current"`
+		Current *float64 `json:"current"`
 	} `json:"temperature"`
 	ATASmartAttributes struct {
 		Table []struct {
-			ID    int    `json:"id"`
-			Name  string `json:"name"`
-			Value int    `json:"value"`
+			ID    int `json:"id"`
+			Value int `json:"value"`
 			Raw   struct {
 				Value int `json:"value"`
 			} `json:"raw"`
 		} `json:"table"`
 	} `json:"ata_smart_attributes"`
 	PowerOnTime struct {
-		Hours int `json:"hours"`
+		Hours *float64 `json:"hours"`
 	} `json:"power_on_time"`
 }
 
@@ -442,31 +456,58 @@ func readSATASMART(d *diskInfo) bool {
 		return false
 	}
 
-	var result smartctlOutput
-	if err := json.Unmarshal(out, &result); err != nil {
+	if err := parseSATASMART(d, out); err != nil {
 		log.Printf("smartctl JSON parse error for %s: %v", d.Device, err)
 		return false
 	}
+	return true
+}
 
-	d.Temperature = float64(result.Temperature.Current)
-	d.PowerOnHours = float64(result.PowerOnTime.Hours)
+// parseSATASMART fills d from smartctl's JSON. Whatever the drive doesn't report becomes NaN.
+func parseSATASMART(d *diskInfo, out []byte) error {
+	var result smartctlOutput
+	if err := json.Unmarshal(out, &result); err != nil {
+		return err
+	}
 
-	// Parse ATA SMART attributes
+	for _, f := range []*float64{&d.Temperature, &d.PercentageUsed, &d.AvailableSpare, &d.PowerOnHours, &d.DataReadBytes,
+		&d.DataWrittenBytes, &d.UnsafeShutdowns, &d.MediaErrors, &d.CriticalWarning, &d.SmartPassed} {
+		*f = math.NaN()
+	}
+	if t := result.Temperature.Current; t != nil {
+		d.Temperature = *t
+	}
+	if h := result.PowerOnTime.Hours; h != nil {
+		d.PowerOnHours = *h
+	}
+	if ok := result.SmartStatus.Passed; ok != nil {
+		d.SmartPassed = 0
+		if *ok {
+			d.SmartPassed = 1
+		}
+	}
+
+	lba := 512.0
+	if result.ModelName == "128GB SSD" { // k8s-ceph-1's system drive counts GiB; checked against a week of node_exporter writes
+		lba = 1 << 30
+	}
 	for _, attr := range result.ATASmartAttributes.Table {
 		switch attr.ID {
 		case 174: // Unexpect_Power_Loss_Ct
 			d.UnsafeShutdowns = float64(attr.Raw.Value)
-		case 202: // Percent_Lifetime_Remain (Crucial/Micron convention: value = % remaining)
-			d.PercentageUsed = 100 - float64(attr.Raw.Value)
+		case 177, 202: // Samsung Wear_Leveling_Count, Crucial Percent_Lifetime_Remain: value counts down from 100
+			d.PercentageUsed = 100 - float64(attr.Value)
+		case 187: // Uncorrectable errors reported to the host
+			d.MediaErrors = float64(attr.Raw.Value)
 		case 241, 246: // Total_LBAs_Written (241 standard, 246 Crucial/Micron)
-			d.DataWrittenBytes = float64(attr.Raw.Value) * 512
+			d.DataWrittenBytes = float64(attr.Raw.Value) * lba
 		case 242: // Total_LBAs_Read
-			d.DataReadBytes = float64(attr.Raw.Value) * 512
+			d.DataReadBytes = float64(attr.Raw.Value) * lba
 		}
 	}
 
 	d.HasSMART = true
-	return true
+	return nil
 }
 
 // --- Combined SMART reader ---
